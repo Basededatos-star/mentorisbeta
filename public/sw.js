@@ -1,4 +1,4 @@
-const CACHE = 'mentoris-v3';
+const CACHE = 'mentoris-v5';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js'];
 
 self.addEventListener('install', e => {
