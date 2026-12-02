@@ -53,13 +53,13 @@ const BAD_EXT = /\.(exe|bat|cmd|com|msi|js|mjs|vbs|ps1|sh|jar|html?|svg|php|scr|
 const DEFAULT_LOGO = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><circle cx="60" cy="60" r="56" fill="#1e3a52"/><path d="M60 28 14 52l46 24 46-24z" fill="#fff"/><path d="M34 64v16c0 8 12 16 26 16s26-8 26-16V64L60 78z" fill="#fff" opacity=".85"/><rect x="100" y="52" width="4" height="30" fill="#fff"/></svg>');
 
 /* ---------- datos y sincronización con el servidor ---------- */
-let DB, SESSION = null, deferredInstall = null, NEED_SETUP = false, LEGACY = null;
+let DB, SESSION = null, deferredInstall = null, NEED_SETUP = false, LEGACY = null, SELGIA = { ok: false, configured: false };
 let S = { view: 'inicio', id: null, q: '', rf: '', bell: false, bz: 'in', msg: null, attC: null, attF: null, anF: 'todos' };
 const COLS = ['users', 'grados', 'cursos', 'modulos', 'tareas', 'entregas', 'examenes', 'intentos', 'asistencia', 'anuncios', 'mensajes', 'notifs'];
 let REV = 0, BASE = null, saveT = null, retryT = null, dirty = false, pushing = false, pulling = false;
 
 async function api(path, o = {}) {
-  const init = { method: o.method || 'GET', credentials: 'same-origin', headers: { ...(o.headers || {}) }, keepalive: !!o.keepalive };
+  const init = { method: o.method || 'GET', credentials: 'same-origin', headers: { ...(o.headers || {}) }, keepalive: !!o.keepalive, signal: o.signal };
   if (o.json !== undefined) { init.method = o.method || 'POST'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(o.json); }
   if (o.raw !== undefined) { init.method = 'POST'; init.body = o.raw; }
   let r;
@@ -127,7 +127,7 @@ async function pull() {
   try {
     const r = await api('/api/db');
     if (dirty || pushing) return false;
-    DB = normalizeDb(r.db); REV = r.rev; BASE = snap(DB);
+    DB = normalizeDb(r.db); REV = r.rev; BASE = snap(DB); SELGIA = r.selgia || SELGIA;
     return true;
   } finally { pulling = false; }
 }
@@ -146,7 +146,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) flush
 window.addEventListener('online', () => { flush(); poll(); });
 function sesionTerminada() {
   if (!SESSION) return;
-  SESSION = null; BASE = null; const cfg = DB.config; DB = defaultDB(); DB.config = cfg;
+  sgReset(); SESSION = null; BASE = null; const cfg = DB.config; DB = defaultDB(); DB.config = cfg;
   render(); toast('Tu sesión terminó. Ingresa de nuevo.');
 }
 
@@ -245,7 +245,7 @@ async function logout(msg) {
   clearTimeout(saveT);
   try { if (dirty && SESSION) { dirty = true; await flush(); } } catch (e) { }
   try { await api('/api/logout', { json: {}, quiet: true }); } catch (e) { }
-  SESSION = null; BASE = null; dirty = false; REV = 0;
+  sgReset(); SESSION = null; BASE = null; dirty = false; REV = 0;
   const cfg = DB.config; DB = defaultDB(); DB.config = cfg;
   try { localStorage.removeItem('nav'); } catch (e) { }
   S = { ...S, view: 'inicio', id: null, bell: false, menu: false, ex: null };
@@ -629,6 +629,7 @@ const FORMS = {
     c.nombre = f.elements.colegio.value.trim() || c.nombre;
     c.colors = { p: f.elements.cp.value, a: f.elements.ca.value, bg: f.elements.cb.value };
     c.ui = { font: f.elements.font.value, radius: f.elements.radius.value, dens: f.elements.dens.value, side: f.elements.side.value };
+    if (f.elements.selgia) c.selgiaOn = f.elements.selgia.checked;
     const file = f.elements.logo.files[0];
     try {
       if (file) { if (!/^image\/(png|jpe?g|webp|gif)$/.test(file.type)) throw new Error('El logo debe ser PNG, JPG, WEBP o GIF.'); if (file.size > 10485760) throw new Error('El logo pesa más de 10 MB.'); c.logo = await resizeImage(file, 500); }
@@ -824,14 +825,36 @@ const horarioTxt = c => {
 };
 const horarioHTML = c => horarioTxt(c).map(esc).join('<br>') || '—';
 const solapa = (a, b) => a.dia === b.dia && tmin(a.inicio) < tmin(b.fin) && tmin(a.fin) > tmin(b.inicio);
+/* ---------- tema visual de cada curso (color + ilustración según el nombre) ---------- */
+const CTHEMES = [
+  [/social|histor|geogr|mundo|civiliz/i, '🌍', 28], [/educaci[oó]n f[ií]sica|deport|f[uú]tbol|gimnasia/i, '⚽', 95],
+  [/maya|cultura|ind[ií]gena|k.?iche|kaqchikel|mam\b/i, '🏺', 38], [/comunic|lengua|lectur|espa[ñn]ol|redacci|ortograf/i, '📖', 215],
+  [/mate|aritm|geometr|[aá]lgebr|c[aá]lcul/i, '🧮', 140], [/f[ií]sic|qu[ií]mic|ciencia|natur|biolog|laborat/i, '⚛️', 268],
+  [/art[ií]st|arte\b|dibujo|pl[aá]stic|pintur|manualid/i, '🎨', 178], [/ciudad|c[ií]vic|formaci[oó]n|valores|[eé]tica|convivencia/i, '🙌', 335],
+  [/ingl|english/i, '🇬🇧', 195], [/m[uú]sica|canto|coro|flauta/i, '🎵', 300], [/computaci|inform[aá]tica|tecnolog|program|rob[oó]tica/i, '💻', 205],
+  [/relig|moral|espiritual/i, '🕊️', 50]
+];
+function cTheme(c) {
+  const m = CTHEMES.find(t => t[0].test(c.nombre || ''));
+  if (m) return { e: m[1], h: m[2] };
+  let h = 0; for (const ch of c.nombre || '') h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return { e: '📚', h };
+}
+const IC_CAL = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 10h18"/></svg>';
+const IC_USER = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>';
+const WAVE = '<svg class="cc-wave" viewBox="0 0 800 90" preserveAspectRatio="none" aria-hidden="true"><path d="M0 48 Q100 6 200 48 T400 48 T600 48 T800 48 V90 H0Z"/><path d="M0 62 Q100 30 200 62 T400 62 T600 62 T800 62 V90 H0Z"/></svg>';
+function cursoCard(c, staff) {
+  const t = cTheme(c), hs = horarioTxt(c), m = U(c.maestroId);
+  return `<article class="ccard" style="--h:${t.h}">
+<div class="cc-top"><span class="cc-ic">${t.e}</span><div class="cc-t"><h3>${esc(c.nombre)}</h3><span>${esc(G(c.gradoId)?.nombre || '')}</span></div><div class="cc-act">${ab('go', 'Abrir curso →', { view: 'curso', id: c.id }, 'sm cc-btn')}${staff && can('cursos') ? eb('curso', c.id) : ''}</div></div>
+<ul class="cc-info">${hs.length ? hs.map(h => `<li>${IC_CAL}<span>${esc(h)}</span></li>`).join('') : `<li>${IC_CAL}<span>Sin horario</span></li>`}<li>${IC_USER}<span>Maestro: ${esc(nm(m))}</span></li></ul>
+${WAVE}<span class="cc-art" aria-hidden="true">${t.e}</span></article>`;
+}
 function vCursos() {
-  const u = me();
-  if (['alumno', 'maestro'].includes(u.role)) {
-    const cs = cursosDe(u);
-    return head(u.role === 'maestro' ? 'Mis cursos' : 'Mis cursos') + (cs.length ? `<div class="grid">${cs.map(c => `<div class="card"><h3>${esc(c.nombre)}</h3><div class="muted">${esc(G(c.gradoId)?.nombre)}</div><p>${horarioHTML(c)}</p><p class="muted">Maestro: ${esc(nm(U(c.maestroId)))}</p>${ab('go', 'Abrir curso', { view: 'curso', id: c.id }, 'sm')}</div>`).join('')}</div>` : empty('No tienes cursos asignados todavía.'));
-  }
-  const list = DB.cursos.filter(c => !S.rf || c.gradoId === S.rf);
-  return head('Cursos', can('cursos') ? ab('nuevoCurso', '＋ Nuevo curso') : '') + `<div class="inl"><div><label class="muted">Grado</label><select data-filter="cursos"><option value="">Todos</option>${gOpts().map(o => `<option value="${o.v}" ${S.rf === o.v ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}</select></div></div><div class="card">${list.length ? `<div class="tw"><table class="tbl"><thead><tr><th>Curso</th><th>Grado</th><th>Horario</th><th>Maestro</th><th></th></tr></thead><tbody>${list.map(c => `<tr><td>${esc(c.nombre)}</td><td>${esc(G(c.gradoId)?.nombre)}</td><td>${horarioHTML(c)}</td><td>${esc(nm(U(c.maestroId)))}</td><td>${ab('go', 'Abrir', { view: 'curso', id: c.id }, 'ghost sm')} ${can('cursos') ? eb('curso', c.id) : ''}</td></tr>`).join('')}</tbody></table></div>` : empty('No hay cursos.')}</div>`;
+  const u = me(), staff = !['alumno', 'maestro'].includes(u.role);
+  const cs = staff ? DB.cursos.filter(c => !S.rf || c.gradoId === S.rf) : cursosDe(u);
+  const filtro = staff ? `<div class="inl"><div><label class="muted">Grado</label><select data-filter="cursos"><option value="">Todos</option>${gOpts().map(o => `<option value="${o.v}" ${S.rf === o.v ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}</select></div></div>` : '';
+  return head(staff ? 'Cursos' : 'Mis cursos', staff && can('cursos') ? ab('nuevoCurso', '＋ Nuevo curso') : '') + filtro + (cs.length ? `<div class="ccards">${cs.map(c => cursoCard(c, staff)).join('')}</div>` : empty(staff ? 'No hay cursos.' : 'No tienes cursos asignados todavía.'));
 }
 function formCurso(ex) {
   if (!DB.grados.length) return alert('Primero crea al menos un grado.');
@@ -1038,14 +1061,36 @@ function vHijos() {
 }
 function vHorario() {
   const u = me(), cs = cursosDe(u), g = G(u.gradoId);
-  if (!cs.length) return head('Horario semanal') + empty('No tienes cursos asignados.');
-  const slots = new Map();
-  cs.forEach(c => (c.horarios || []).forEach(h => slots.set(h.inicio + '-' + h.fin, { i: h.inicio, f: h.fin, rec: false })));
-  (g?.recreos || []).forEach(r => slots.set(r.i + '-' + r.f, { i: r.i, f: r.f, rec: true }));
-  const list = [...slots.values()].sort((a, b) => tmin(a.i) - tmin(b.i));
+  if (!cs.length) return head('Mi horario') + empty('No tienes cursos asignados.');
   const dias = DAYS.filter(d => cs.some(c => (c.horarios || []).some(h => h.dia === d)));
-  if (!dias.length) return head('Horario semanal') + empty('Tus cursos aún no tienen horario.');
-  return head('Horario semanal') + `<div class="card tw"><table class="tbl sched"><thead><tr><th>Hora</th>${dias.map(d => `<th class="c">${d}</th>`).join('')}</tr></thead><tbody>${list.map(s => s.rec ? `<tr class="rec"><td>${fmtT(s.i)} – ${fmtT(s.f)}</td><td colspan="${dias.length}">🍎 Recreo</td></tr>` : `<tr><td>${fmtT(s.i)} – ${fmtT(s.f)}</td>${dias.map(d => { const c = cs.find(x => (x.horarios || []).some(h => h.dia === d && h.inicio === s.i && h.fin === s.f)); return `<td>${c ? `<b>${esc(c.nombre)}</b><br><small>${esc(nm(U(c.maestroId)))}</small>` : ''}</td>`; }).join('')}</tr>`).join('')}</tbody></table></div>`;
+  if (!dias.length) return head('Mi horario') + empty('Tus cursos aún no tienen horario.');
+  const dnames = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+  const now = new Date(), hoy = dnames[now.getDay()], nowM = now.getHours() * 60 + now.getMinutes();
+  const items = d => cs.flatMap(c => (c.horarios || []).filter(h => h.dia === d).map(h => ({ c, h, a: tmin(h.inicio), b: tmin(h.fin) }))).sort((x, y) => x.a - y.a);
+  const all = dias.flatMap(items);
+  const start = Math.floor(Math.min(...all.map(x => x.a)) / 60) * 60, end = Math.ceil(Math.max(...all.map(x => x.b)) / 60) * 60;
+  const rec = (g?.recreos || []).map(r => ({ i: r.i, f: r.f, a: tmin(r.i), b: tmin(r.f) })).filter(r => r.b > start && r.a < end);
+  const PX = 1.35, H = (end - start) * PX;
+  const sub = x => u.role === 'maestro' ? (G(x.c.gradoId)?.nombre || '') : nm(U(x.c.maestroId));
+  const block = (x, d) => {
+    const t = cTheme(x.c), hg = (x.b - x.a) * PX, isNow = d === hoy && nowM >= x.a && nowM < x.b;
+    return `<div class="tt-b${isNow ? ' now' : ''}" style="--h:${t.h};top:${(x.a - start) * PX}px;height:${hg - 3}px" title="${esc(x.c.nombre)} · ${fmtT(x.h.inicio)} – ${fmtT(x.h.fin)}"><b>${t.e} ${esc(x.c.nombre)}</b>${hg >= 50 ? `<span>${fmtT(x.h.inicio)} – ${fmtT(x.h.fin)}</span>` : ''}${hg >= 76 ? `<small>${esc(sub(x))}</small>` : ''}</div>`;
+  };
+  const hours = []; for (let t = start; t <= end; t += 60) hours.push(`<span style="top:${(t - start) * PX}px">${fmtT(Math.floor(t / 60) + ':00')}</span>`);
+  const recBands = rec.map(r => `<div class="tt-rec" style="top:${(r.a - start) * PX}px;height:${(r.b - r.a) * PX}px"><span>🍎 Recreo</span></div>`).join('');
+  const nowLine = dias.includes(hoy) && nowM >= start && nowM <= end ? `<div class="tt-now" style="top:${(nowM - start) * PX}px"><i></i></div>` : '';
+  const hoyItems = dias.includes(hoy) ? items(hoy) : [];
+  const cur = hoyItems.find(x => nowM >= x.a && nowM < x.b), nxt = hoyItems.find(x => x.a > nowM);
+  const resumen = cur ? `Ahora: <b>${esc(cur.c.nombre)}</b> · hasta las ${fmtT(cur.h.fin)}` : nxt ? `Siguiente clase: <b>${esc(nxt.c.nombre)}</b> · a las ${fmtT(nxt.h.inicio)}` : (dias.includes(hoy) ? 'Ya terminaron tus clases de hoy 🎉' : 'Hoy no tienes clases 😎');
+  const sel = dias.includes(S.hday) ? S.hday : (dias.includes(hoy) ? hoy : dias[0]);
+  const lista = [...items(sel).map(x => ({ ...x, k: 'c' })), ...rec.map(r => ({ ...r, k: 'r' }))].sort((x, y) => x.a - y.a);
+  const desk = `<div class="tt tt-desk" style="--n:${dias.length};--ph:${60 * PX}px"><div class="tt-head"><span></span>${dias.map(d => `<div class="${d === hoy ? 'hoy' : ''}">${d}${d === hoy ? '<small>Hoy</small>' : ''}</div>`).join('')}</div><div class="tt-body" style="height:${H}px"><div class="tt-axis">${hours.join('')}</div>${dias.map(d => `<div class="tt-col${d === hoy ? ' hoy' : ''}">${recBands}${items(d).map(x => block(x, d)).join('')}</div>`).join('')}${nowLine}</div></div>`;
+  const mob = `<div class="tt-mob"><div class="tt-tabs">${dias.map(d => `<button type="button" class="${d === sel ? 'on' : ''}" data-act="hday" data-d="${d}">${d.slice(0, 3)}${d === hoy ? '<i></i>' : ''}</button>`).join('')}</div><div class="tt-list">${lista.map(x => {
+    if (x.k === 'r') return `<div class="tt-lr"><time>${fmtT(x.i)}<small>${fmtT(x.f)}</small></time><div class="tt-rc">🍎 Recreo</div></div>`;
+    const t = cTheme(x.c), isNow = sel === hoy && nowM >= x.a && nowM < x.b;
+    return `<div class="tt-lr"><time>${fmtT(x.h.inicio)}<small>${fmtT(x.h.fin)}</small></time><div class="tt-lc${isNow ? ' now' : ''}" style="--h:${t.h}"><span class="tt-e">${t.e}</span><div><b>${esc(x.c.nombre)}</b><small>${esc(sub(x))}</small></div>${isNow ? '<em>Ahora</em>' : ''}</div></div>`;
+  }).join('') || empty('Sin clases este día.')}</div></div>`;
+  return head('Mi horario') + `<div class="tt-sum"><span>📍</span><div>${resumen}</div></div>` + desk + mob;
 }
 
 /* ---------- asistencia ---------- */
@@ -1223,6 +1268,7 @@ function vPersonalizar() {
   const sel = (n, l, opts, cur) => `<div class="fld"><label>${l}</label><select name="${n}">${opts.map(([v, t]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>`;
   return head('Diseño del colegio') + `<div class="card"><form data-form="tema"><h3>Identidad</h3><div class="grid2"><div class="fld"><label>Nombre del colegio</label><input name="colegio" value="${esc(c.nombre)}" required maxlength="80"></div><div class="fld"><label>Logo (PNG, JPG…)</label><input type="file" name="logo" accept="image/png,image/jpeg,image/webp,image/gif"></div></div>${c.logo ? `<label class="chk"><input type="checkbox" name="quitar"> Quitar logo actual</label><br>` : ''}
 <div class="fld" style="margin-top:10px"><label>Ícono de la app instalada (opcional)</label><input type="file" name="appicon" accept="image/png,image/jpeg,image/webp"><small>Es el ícono que aparece en la pantalla del teléfono al instalar <b>Mentoris</b>. Usa una imagen cuadrada (ideal 512×512). Puede ser distinta al logo del colegio.</small></div>${c.appIconV ? `<label class="chk"><input type="checkbox" name="quitaricon"> Volver al ícono predeterminado de Mentoris</label><br>` : ''}
+<h3 style="margin-top:14px">🐥 Selgia · asistente de estudio con IA</h3><label class="chk"><input type="checkbox" name="selgia" ${c.selgiaOn !== false ? 'checked' : ''}> Activar a Selgia para los alumnos</label><p class="muted" style="margin:6px 0 0">${SELGIA.configured ? '✅ La IA está conectada al servidor.' : '⚠️ Falta conectar la IA: agrega la variable <b>LLM_API_KEY</b> en Render (mira la guía).'} Selgia no aparece en el apartado de exámenes.</p>
 <h3 style="margin-top:14px">Colores</h3><div class="presets">${PRESETS.map(p => `<button type="button" class="preset" data-act="preset" data-p="${p.p}" data-a="${p.a}" data-bg="${p.bg}"><i style="background:${p.p}"></i><i style="background:${p.a}"></i>${p.n}</button>`).join('')}</div>
 <div class="inl"><div><label class="muted">Menú</label><input type="color" name="cp" value="${c.colors.p}"></div><div><label class="muted">Acento (botones)</label><input type="color" name="ca" value="${c.colors.a}"></div><div><label class="muted">Fondo</label><input type="color" name="cb" value="${c.colors.bg}"></div></div>
 <h3>Estilo</h3><div class="grid2">${sel('font', 'Tipo de letra', [['moderna', 'Moderna'], ['redondeada', 'Redondeada'], ['clasica', 'Clásica'], ['compacta', 'Compacta']], ui.font || 'moderna')}${sel('radius', 'Bordes', [['recto', 'Rectos'], ['suave', 'Suaves'], ['redondo', 'Muy redondeados']], ui.radius || 'suave')}${sel('dens', 'Espaciado', [['compacta', 'Compacto'], ['normal', 'Normal'], ['amplia', 'Amplio']], ui.dens || 'normal')}${sel('side', 'Menú lateral', [['oscuro', 'Color sólido'], ['color', 'Degradado'], ['claro', 'Claro']], ui.side || 'oscuro')}</div>
@@ -1344,6 +1390,7 @@ const A = {
   notif: d => { const n = DB.notifs.find(x => x.id === d.id); if (n) { n.leido = true; save(); go(n.view && accesoVista(n.view, me()) ? n.view : 'inicio'); } },
   instalar: async () => { if (!deferredInstall) return ayudaInstalar(); deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; render(); },
   instalarAyuda: () => ayudaInstalar(),
+  hday: d => { S.hday = d.d; render(); },
   espacio: async () => { const el = $('#stg'); if (el) el.textContent = 'Calculando…'; try { const r = await api('/api/storage'); if (el) el.textContent = `${r.count} archivos · ${fmtSize(r.bytes)} usados de 10 GB`; } catch (e) { toast(e.message); } },
   cierreAnio: () => formCierre(),
   cerrarInst: () => { try { localStorage.setItem('instOff', '1'); } catch (e) { } render(); },
@@ -1729,6 +1776,124 @@ new MutationObserver(() => { cancelAnimationFrame(decT); decT = requestAnimation
 })); }).observe(document.body, { childList: true, subtree: true });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredInstall = e; if (SESSION && !$('.modal')) render(); });
 window.addEventListener('appinstalled', () => { deferredInstall = null; });
+
+/* =====================================================================
+   Selgia — compañera de estudio con IA (solo alumnos). No aparece en exámenes.
+   ===================================================================== */
+const SG = { open: false, msgs: [], busy: false, voice: (() => { try { return localStorage.getItem('sgVoice') !== '0'; } catch (e) { return true; } })(), curso: '', speaking: false, ctl: null, rec: null };
+const SG_QUICK = [
+  ['📝', 'Hazme un cuestionario', 'Hazme un cuestionario para estudiar. Hazme una pregunta a la vez y espera mi respuesta.'],
+  ['📚', '¿Qué repaso?', '¿Qué debería repasar para mi próximo parcial, según mis tareas y exámenes?'],
+  ['💡', 'Explícame un tema', 'Quiero que me expliques un tema. Pregúntame cuál.'],
+  ['🎯', 'Mis errores', 'Ayúdame a repasar los errores que tuve en mis tareas y exámenes anteriores.']
+];
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const sgPlain = t => String(t || '').replace(/https?:\/\/\S+/g, '').replace(/[*_#`>~|]/g, '').replace(/\p{Extended_Pictographic}/gu, '').replace(/\s+/g, ' ').trim();
+const sgFmt = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>');
+function sgVisible() {
+  const u = SESSION ? me() : null;
+  if (!u || u.role !== 'alumno' || !SELGIA.ok) return false;
+  if (['examenes', 'examen'].includes(S.view)) return false;                                   // apartado de exámenes: Selgia se oculta
+  if (DB.intentos.some(i => i.alumnoId === u.id && i.estado === 'en_curso')) return false;       // examen en curso
+  return true;
+}
+function sgReset() { SG.msgs = []; SG.open = false; SG.busy = false; SG.curso = ''; if (SG.ctl) SG.ctl.abort(); if (SG.rec) { try { SG.rec.abort(); } catch (e) { } } sgStop(); const r = $('#selgia'); if (r) r.remove(); }
+function sgSync() {
+  const el = $('#selgia');
+  if (!sgVisible()) { if (el) { el.remove(); if (SG.ctl) SG.ctl.abort(); SG.busy = false; SG.open = false; sgStop(); } return; }
+  if (!el) { const d = document.createElement('div'); d.id = 'selgia'; document.body.appendChild(d); sgDraw(); }
+}
+function sgDraw() {
+  const root = $('#selgia'); if (!root) return;
+  const cs = cursosDe(me());
+  root.className = 'sg' + (SG.open ? ' open' : '') + (SG.speaking ? ' talking' : '');
+  root.innerHTML = `<div class="sg-panel" role="dialog" aria-label="Selgia, tu compañera de estudio">
+<header><img src="/selgia.png" alt=""><div class="sg-ti"><b>Selgia</b><small>Tu compañera de estudio</small></div><button type="button" class="sg-ib" data-sg="voice" title="${SG.voice ? 'Silenciar a Selgia' : 'Activar la voz de Selgia'}">${SG.voice ? '🔊' : '🔇'}</button><button type="button" class="sg-ib" data-sg="close" title="Cerrar">✕</button></header>
+${cs.length > 1 ? `<select class="sg-curso" aria-label="Curso"><option value="">📚 Todos mis cursos</option>${cs.map(c => `<option value="${c.id}" ${SG.curso === c.id ? 'selected' : ''}>${esc(c.nombre)}</option>`).join('')}</select>` : ''}
+<div class="sg-msgs" aria-live="polite"></div>
+<div class="sg-quick">${SG_QUICK.map((q, i) => `<button type="button" data-sg="q" data-i="${i}">${q[0]} ${q[1]}</button>`).join('')}</div>
+<form class="sg-in"><button type="button" class="sg-ib sg-mic" data-sg="mic" title="Hablar con Selgia" ${SR ? '' : 'hidden'}>🎤</button><input type="text" maxlength="600" placeholder="Escríbele a Selgia…" autocomplete="off" enterkeyhint="send"><button class="sg-send" title="Enviar">➤</button></form></div>
+<button type="button" class="sg-fab" data-sg="toggle" aria-label="${SG.open ? 'Cerrar' : 'Abrir'} a Selgia"><span class="sg-cloud"><img src="/selgia.png" alt="Selgia"></span><span class="sg-hello">¡Hola! ¿Estudiamos? ✨</span></button>`;
+  sgMsgs();
+}
+function sgMsgs() {
+  const box = $('#selgia .sg-msgs'); if (!box) return;
+  box.innerHTML = SG.msgs.map(m => `<div class="sg-m ${m.role === 'user' ? 'me' : 'bot'}">${m.role === 'user' ? '' : '<img src="/selgia.png" alt="">'}<div class="sg-b">${sgFmt(m.content)}</div></div>`).join('') + (SG.busy ? '<div class="sg-m bot"><img src="/selgia.png" alt=""><div class="sg-b sg-typing"><i></i><i></i><i></i></div></div>' : '');
+  box.scrollTop = box.scrollHeight;
+}
+/* voz: Selgia habla con la voz en español del dispositivo */
+let sgVoiceObj = null;
+const sgHasTTS = 'speechSynthesis' in window;
+function sgPickVoice() { if (!sgHasTTS) return null; const vs = speechSynthesis.getVoices(); for (const p of ['es-mx', 'es-us', 'es-419', 'es-gt', 'es-es', 'es']) { const v = vs.find(v => (v.lang || '').replace('_', '-').toLowerCase().startsWith(p)); if (v) return v; } return null; }
+if (sgHasTTS) speechSynthesis.onvoiceschanged = () => { sgVoiceObj = sgPickVoice(); };
+function sgUnlock() { try { if (!sgHasTTS) return; const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } catch (e) { } }
+function sgTalking(on) { SG.speaking = on; const r = $('#selgia'); if (r) r.classList.toggle('talking', on); }
+function sgStop() { try { if (sgHasTTS) speechSynthesis.cancel(); } catch (e) { } sgTalking(false); }
+function sgSpeak(text) {
+  if (!SG.voice || !sgHasTTS) return;
+  const clean = sgPlain(text); if (!clean) return;
+  try { speechSynthesis.cancel(); } catch (e) { }
+  const parts = clean.match(/[^.!?¡¿:;\n]+[.!?]*/g) || [clean], chunks = []; let cur = '';
+  for (const p of parts) { if ((cur + p).length > 150 && cur) { chunks.push(cur); cur = p; } else cur += p; }
+  if (cur.trim()) chunks.push(cur);
+  const v = sgVoiceObj || (sgVoiceObj = sgPickVoice());
+  chunks.forEach((c, i) => {
+    const u = new SpeechSynthesisUtterance(c.trim());
+    u.lang = v ? v.lang : 'es-MX'; if (v) u.voice = v; u.pitch = 1.35; u.rate = 1.03;
+    if (i === 0) u.onstart = () => sgTalking(true);
+    if (i === chunks.length - 1) { u.onend = () => sgTalking(false); u.onerror = () => sgTalking(false); }
+    speechSynthesis.speak(u);
+  });
+}
+function sgMic() {
+  if (!SR) return;
+  if (SG.rec) { try { SG.rec.stop(); } catch (e) { } return; }
+  sgStop(); sgUnlock();
+  const r = new SR(), root = $('#selgia'); r.lang = 'es-MX'; r.interimResults = false; r.maxAlternatives = 1;
+  r.onstart = () => root && root.classList.add('listening');
+  r.onend = () => { root && root.classList.remove('listening'); SG.rec = null; };
+  r.onerror = () => { root && root.classList.remove('listening'); SG.rec = null; toast('No pude escucharte. Revisa el permiso del micrófono 🎤'); };
+  r.onresult = e => { const t = e.results[0][0].transcript; if (t) sgSend(t); };
+  SG.rec = r; try { r.start(); } catch (e) { SG.rec = null; }
+}
+function sgOpen() {
+  SG.open = true; sgUnlock();
+  if (!SG.msgs.length) {
+    const g = `¡Hola, ${me().nombre1}! Soy Selgia 🐥. Estoy aquí para ayudarte a estudiar para tu próximo parcial. Puedo hacerte cuestionarios, explicarte temas o decirte qué repasar según tus tareas y exámenes. ¿Qué quieres hacer?`;
+    SG.msgs.push({ role: 'assistant', content: g, local: true }); setTimeout(() => sgSpeak(g), 350);
+  }
+  sgDraw();
+  if (window.matchMedia && matchMedia('(pointer:fine)').matches) setTimeout(() => { const i = $('#selgia .sg-in input'); if (i) i.focus(); }, 350);
+}
+function sgClose() { SG.open = false; if (SG.rec) { try { SG.rec.abort(); } catch (e) { } } sgStop(); sgDraw(); }
+async function sgSend(text) {
+  text = String(text || '').trim(); if (!text || SG.busy) return;
+  sgStop(); SG.msgs.push({ role: 'user', content: text }); SG.busy = true; sgMsgs();
+  const hist = SG.msgs.filter(m => !m.local).slice(-10).map(m => ({ role: m.role, content: m.content.slice(0, 700) }));
+  SG.ctl = new AbortController();
+  try {
+    const r = await api('/api/selgia', { json: { messages: hist, curso: SG.curso }, signal: SG.ctl.signal });
+    SG.busy = false; SG.msgs.push({ role: 'assistant', content: r.reply }); sgMsgs(); sgSpeak(r.reply);
+  } catch (e) {
+    SG.busy = false;
+    if (e.name === 'AbortError') return;
+    if (e.status === 423) { sgSync(); return; }
+    SG.msgs.push({ role: 'assistant', content: e.offline ? 'No tengo conexión ahora mismo. Intenta otra vez en un momento 📶' : (e.message || 'Algo salió mal. Intenta de nuevo.'), local: true }); sgMsgs();
+  }
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest && e.target.closest('[data-sg]'); if (!b || !b.closest('#selgia')) return;
+  const a = b.dataset.sg;
+  if (a === 'toggle') { SG.open ? sgClose() : sgOpen(); }
+  else if (a === 'close') sgClose();
+  else if (a === 'voice') { SG.voice = !SG.voice; try { localStorage.setItem('sgVoice', SG.voice ? '1' : '0'); } catch (x) { } if (!SG.voice) sgStop(); else sgUnlock(); const i = $('#selgia .sg-in input'), v = i ? i.value : ''; sgDraw(); const i2 = $('#selgia .sg-in input'); if (i2) i2.value = v; }
+  else if (a === 'q') sgSend(SG_QUICK[+b.dataset.i][2]);
+  else if (a === 'mic') sgMic();
+});
+document.addEventListener('submit', e => { if (!e.target.classList || !e.target.classList.contains('sg-in')) return; e.preventDefault(); const i = e.target.querySelector('input'), t = i.value; i.value = ''; sgSend(t); });
+document.addEventListener('change', e => { if (e.target.classList && e.target.classList.contains('sg-curso')) SG.curso = e.target.value; });
+const render0 = render;
+render = function () { const r = render0.apply(this, arguments); try { sgSync(); } catch (e) { console.error(e); } return r; };
 
 /* ---------- arranque ---------- */
 async function readLegacy() {
