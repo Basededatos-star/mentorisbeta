@@ -154,6 +154,84 @@ function stripFiles(node) {
 }
 const YEAR_CLEAR = ['modulos', 'tareas', 'entregas', 'examenes', 'intentos', 'asistencia', 'anuncios', 'mensajes', 'notifs'];
 
+/* ---------- Selgia: asistente de estudio con IA (cualquier API compatible con OpenAI: Groq, Cerebras, OpenRouter, Gemini...) ---------- */
+const LLM_KEY = (process.env.LLM_API_KEY || '').trim();
+const LLM_BASE = (process.env.LLM_BASE_URL || 'https://api.groq.com/openai/v1').trim().replace(/\/+$/, '');
+const LLM_MODEL = (process.env.LLM_MODEL || 'llama-3.3-70b-versatile').trim();
+const LLM_FALLBACK = (process.env.LLM_MODEL_FALLBACK || 'llama-3.1-8b-instant').trim();
+const selgiaOk = () => !!LLM_KEY && db.config.selgiaOn !== false;
+const sgHits = new Map();
+let sgActive = 0;
+const SG_SYSTEM = `Eres Selgia, una compañera de estudio muy amable, alegre y paciente para alumnos de un colegio en Guatemala. Hablas en español sencillo, con frases cortas y algún emoji de vez en cuando.
+Tu trabajo es ayudar al alumno a estudiar para su próximo parcial usando lo que sabes de sus cursos (contexto al final) y conocimientos generales adecuados a su grado.
+Puedes: hacer cuestionarios (UNA pregunta a la vez; espera la respuesta; luego corrige con cariño, explica y sigue con otra), explicar temas, resumir, sugerir qué repasar según sus tareas y los errores que tuvo en exámenes ya realizados, y responder dudas.
+Reglas:
+1) Nunca des ni inventes preguntas o respuestas de exámenes que el alumno todavía no ha realizado.
+2) No hagas las tareas por el alumno: guíalo con pistas y explica el método paso a paso.
+3) Si pregunta algo que no es escolar, responde muy breve y vuelve al estudio.
+4) No inventes notas, fechas ni contenidos que no estén en el contexto; si no lo sabes, dilo.
+5) Respuestas cortas (máximo 110 palabras), salvo que pida una explicación larga.
+6) Tu respuesta se leerá en voz alta: no uses tablas, listas largas, enlaces, markdown ni símbolos raros.
+7) Si el alumno parece triste, angustiado o habla de algo grave, responde con calma y sugiérele hablar con su maestro o con un adulto de confianza.`;
+const clip = (s, n) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, n);
+function selgiaContext(u, cursoId) {
+  const now = Date.now(), g = db.grados.find(x => x.id === u.gradoId);
+  const cs = db.cursos.filter(c => c.gradoId === u.gradoId && (!cursoId || c.id === cursoId));
+  const out = [`Grado del alumno: ${g ? g.nombre : 'sin grado'}.`, `Fecha de hoy: ${new Date().toISOString().slice(0, 10)}.`];
+  for (const c of cs) {
+    out.push(`\n## Curso: ${c.nombre}`);
+    const mods = db.modulos.filter(m => m.cursoId === c.id).slice(-6);
+    if (mods.length) { out.push('Contenidos del curso:'); mods.forEach(m => out.push(`- ${clip(m.titulo, 80)}: ${clip(m.descripcion, 350)}`)); }
+    const ts = db.tareas.filter(t => t.cursoId === c.id && new Date(t.publica) <= now).sort((a, b) => String(b.entrega).localeCompare(String(a.entrega))).slice(0, 6);
+    if (ts.length) out.push('Tareas:');
+    for (const t of ts) {
+      const e = db.entregas.find(x => x.tareaId === t.id && x.alumnoId === u.id);
+      let l = `- "${clip(t.titulo, 80)}" (${t.puntos} pts, límite ${String(t.entrega).slice(0, 10)}): ${clip(t.descripcion, 220)}`;
+      if (!e) l += ' → NO entregada';
+      else {
+        l += ` → Entregó: "${clip(e.texto, 300)}"${e.archivo ? ` [archivo: ${clip(e.archivo.name, 40)}]` : ''}`;
+        l += e.nota !== undefined && e.nota !== null && e.nota !== '' ? ` | Nota: ${e.nota}/${t.puntos}` : ' | sin calificar aún';
+        if (e.comentario) l += ` | Comentario del maestro: "${clip(e.comentario, 250)}"`;
+      }
+      out.push(l);
+    }
+    for (const x of db.examenes.filter(x => x.cursoId === c.id)) {
+      const it = db.intentos.find(i => i.examenId === x.id && i.alumnoId === u.id && i.estado !== 'en_curso');
+      if (!it) {
+        if (x.cierra && new Date(x.cierra) > now) out.push(`Próximo examen: "${clip(x.titulo, 80)}" (abre ${String(x.abre).slice(0, 16).replace('T', ' ')}, cierra ${String(x.cierra).slice(0, 16).replace('T', ' ')}). Instrucciones: ${clip(x.descripcion, 250)}`);
+        continue;
+      }
+      const total = (x.preguntas || []).reduce((s, q) => s + (+q.puntos || 0), 0);
+      out.push(`Examen ya realizado: "${clip(x.titulo, 80)}" → nota ${it.nota ?? '?'}/${total}.`);
+      (x.preguntas || []).slice(0, 14).forEach((q, n) => {
+        const r = (it.respuestas || {})[q.id];
+        let mine = r, ok = null, good = '';
+        if (q.tipo === 'opcion') { mine = (q.opciones || [])[+r]; ok = r !== undefined && r !== '' && +r === +q.correcta; good = (q.opciones || [])[+q.correcta]; }
+        else if (q.tipo === 'vf') { mine = r === 'v' ? 'Verdadero' : r === 'f' ? 'Falso' : r; ok = r !== undefined && String(r) === String(q.correcta); good = q.correcta === 'v' ? 'Verdadero' : 'Falso'; }
+        else { const mp = (it.manual || {})[q.id]; ok = mp !== undefined ? +mp >= (+q.puntos || 0) : null; }
+        const reveal = x.mostrar !== false;
+        out.push(`  · P${n + 1} (${q.tipo}): ${clip(q.texto, 200)} | Respondió: "${clip(mine, 200) || 'sin responder'}" | ${ok === null ? 'pendiente de revisión' : ok ? 'CORRECTA' : 'INCORRECTA' + (reveal && good ? ` (la correcta era: "${clip(good, 120)}")` : '')}`);
+      });
+    }
+  }
+  const text = out.join('\n');
+  return text.length > 7000 ? text.slice(0, 7000) + '\n[...contexto recortado]' : text;
+}
+async function callLLM(messages) {
+  const models = [LLM_MODEL, LLM_FALLBACK].filter((m, i, a) => m && a.indexOf(m) === i);
+  let last;
+  for (const model of models) {
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 30000);
+    try {
+      const r = await fetch(`${LLM_BASE}/chat/completions`, { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${LLM_KEY}` }, body: JSON.stringify({ model, messages, temperature: 0.6, max_tokens: 420 }) });
+      if (r.ok) { const d = await r.json(); const t = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content; if (t) return String(t).trim(); last = new Error('respuesta vacía'); }
+      else { last = new Error(`LLM ${r.status}: ${(await r.text()).slice(0, 200)}`); console.error(`Selgia: ${model} → ${last.message}`); }
+    } catch (e) { last = e; console.error(`Selgia: ${model} → ${e.message}`); }
+    finally { clearTimeout(to); }
+  }
+  throw last || new Error('sin respuesta');
+}
+
 /* ---------- contraseñas y sesiones ---------- */
 const pbkdf2 = (pw, salt) => new Promise((res, rej) => crypto.pbkdf2(String(pw), String(salt), 120000, 32, 'sha256', (e, k) => e ? rej(e) : res(k.toString('hex'))));
 const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
@@ -427,7 +505,7 @@ async function route(req, res, url) {
   if (p.startsWith('/api/')) {
     const u = needUser(req, res); if (!u) return;
     if (p === '/api/rev' && m === 'GET') return json(res, 200, { rev: db._rev });
-    if (p === '/api/db' && m === 'GET') { setSession(res, u.id); return json(res, 200, { rev: db._rev, db: visibleDb(u) }); }
+    if (p === '/api/db' && m === 'GET') { setSession(res, u.id); return json(res, 200, { rev: db._rev, db: visibleDb(u), selgia: { ok: selgiaOk(), configured: !!LLM_KEY } }); }
     if (p === '/api/sync' && m === 'POST') {
       const b = await readJson(req, 8 * 1048576);
       if (applyPatch(u, b.patch || {})) touchDb();
@@ -486,6 +564,26 @@ async function route(req, res, url) {
         return json(res, 200, { v: db.config.appIconV });
       }
       if (m === 'DELETE') { db.config.appIconV = 0; touchDb(); return json(res, 200, { ok: true }); }
+    }
+    if (p === '/api/selgia' && m === 'POST') {
+      if (u.role !== 'alumno') return json(res, 403, { error: 'Selgia es para alumnos.' });
+      if (!selgiaOk()) return json(res, 503, { error: 'Selgia todavía no está activada.' });
+      if (db.intentos.some(i => i.alumnoId === u.id && i.estado === 'en_curso')) return json(res, 423, { error: 'Selgia descansa mientras haces un examen. 📝' });
+      const now = Date.now(), hits = (sgHits.get(u.id) || []).filter(t => now - t < 86400000);
+      if (hits.filter(t => now - t < 3600000).length >= 30) return json(res, 429, { error: 'Ya estudiaste mucho con Selgia por ahora 😊. Descansa un ratito y vuelve más tarde.' });
+      if (hits.length >= 120) return json(res, 429, { error: 'Llegaste al límite de mensajes de hoy. ¡Mañana seguimos estudiando! 🌟' });
+      if (sgActive >= 4) return json(res, 429, { error: 'Selgia está atendiendo a otros alumnos. Intenta de nuevo en unos segundos ⏳' });
+      const b = await readJson(req, 64 * 1024);
+      const msgs = (Array.isArray(b.messages) ? b.messages : []).filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string').slice(-10).map(m => ({ role: m.role, content: m.content.slice(0, 700) }));
+      if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return json(res, 400, { error: 'Escribe tu pregunta.' });
+      hits.push(now); sgHits.set(u.id, hits);
+      const ctx = selgiaContext(u, typeof b.curso === 'string' ? b.curso : '');
+      sgActive++;
+      try {
+        const reply = await callLLM([{ role: 'system', content: `${SG_SYSTEM}\n\n=== CONTEXTO DEL ALUMNO ===\n${ctx}` }, ...msgs]);
+        return json(res, 200, { reply: reply.slice(0, 2500) });
+      } catch (e) { return json(res, 502, { error: 'Selgia no pudo responder ahora. Intenta de nuevo en un momento 🙏' }); }
+      finally { sgActive--; }
     }
     if (p === '/api/storage' && m === 'GET') {
       if (u.role !== 'admin') return json(res, 403, { error: 'Solo el administrador.' });
