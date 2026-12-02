@@ -217,19 +217,54 @@ function selgiaContext(u, cursoId) {
   const text = out.join('\n');
   return text.length > 7000 ? text.slice(0, 7000) + '\n[...contexto recortado]' : text;
 }
+const LLM_HEADERS = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${LLM_KEY}`, 'User-Agent': 'Mentoris/1.0', Accept: 'application/json' });
+const redact = s => String(s || '').split(LLM_KEY).join('***').replace(/\s+/g, ' ').slice(0, 260);
+async function llmOnce(model, messages, maxTokens) {
+  const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 30000);
+  try {
+    const r = await fetch(`${LLM_BASE}/chat/completions`, { method: 'POST', signal: ctl.signal, headers: LLM_HEADERS(), body: JSON.stringify({ model, messages, temperature: 0.6, max_tokens: maxTokens }) });
+    if (!r.ok) return { ok: false, status: r.status, detail: redact(await r.text()) };
+    const d = await r.json();
+    const t = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content;
+    return t ? { ok: true, status: 200, text: String(t).trim() } : { ok: false, status: 200, detail: 'respuesta vacía del modelo' };
+  } catch (e) { return { ok: false, status: 0, detail: e.name === 'AbortError' ? 'tiempo de espera agotado (30 s)' : redact(e.message) }; }
+  finally { clearTimeout(to); }
+}
+/* Pide al proveedor la lista de modelos y elige uno de chat (por si el configurado fue retirado) */
+let llmModelsCache = { at: 0, ids: [] };
+async function llmListModels() {
+  if (Date.now() - llmModelsCache.at < 6 * 3600 * 1000 && llmModelsCache.ids.length) return llmModelsCache.ids;
+  try {
+    const r = await fetch(`${LLM_BASE}/models`, { headers: LLM_HEADERS() });
+    if (!r.ok) return [];
+    const d = await r.json();
+    llmModelsCache = { at: Date.now(), ids: ((d && d.data) || []).map(m => m.id).filter(Boolean) };
+  } catch (e) { }
+  return llmModelsCache.ids;
+}
+const NOT_CHAT = /whisper|guard|safeguard|tts|embed|orpheus|playai|moderation|rerank|transcri|speech|image|vision-preview/i;
+const MODEL_PREF = [/llama-3\.3-70b/i, /llama-3\.1-8b/i, /gpt-oss-20b/i, /gpt-oss-120b/i, /llama-?4/i, /qwen/i, /gemma/i, /llama/i, /mistral|mixtral/i];
+async function llmPickModels(exclude) {
+  const ids = (await llmListModels()).filter(id => !NOT_CHAT.test(id) && !exclude.includes(id));
+  const out = [];
+  for (const re of MODEL_PREF) for (const id of ids) if (re.test(id) && !out.includes(id)) out.push(id);
+  return out.slice(0, 2);
+}
 async function callLLM(messages) {
-  const models = [LLM_MODEL, LLM_FALLBACK].filter((m, i, a) => m && a.indexOf(m) === i);
-  let last;
-  for (const model of models) {
-    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 30000);
-    try {
-      const r = await fetch(`${LLM_BASE}/chat/completions`, { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${LLM_KEY}` }, body: JSON.stringify({ model, messages, temperature: 0.6, max_tokens: 420 }) });
-      if (r.ok) { const d = await r.json(); const t = d && d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content; if (t) return String(t).trim(); last = new Error('respuesta vacía'); }
-      else { last = new Error(`LLM ${r.status}: ${(await r.text()).slice(0, 200)}`); console.error(`Selgia: ${model} → ${last.message}`); }
-    } catch (e) { last = e; console.error(`Selgia: ${model} → ${e.message}`); }
-    finally { clearTimeout(to); }
+  const tried = [];
+  let last = { detail: 'sin intentos' };
+  for (const model of [LLM_MODEL, LLM_FALLBACK].filter((m, i, a) => m && a.indexOf(m) === i)) {
+    const r = await llmOnce(model, messages, 420); tried.push(model);
+    if (r.ok) return r.text;
+    last = r; console.error(`Selgia: ${model} → ${r.status} ${r.detail}`);
+    if (r.status === 401 || r.status === 403) throw new Error(`clave rechazada (${r.status})`);
   }
-  throw last || new Error('sin respuesta');
+  for (const model of await llmPickModels(tried)) {     // los configurados fallaron: probamos modelos que el proveedor sí tiene
+    const r = await llmOnce(model, messages, 420);
+    if (r.ok) { console.error(`Selgia: usando el modelo ${model} (detectado automáticamente). Puedes fijarlo con LLM_MODEL.`); return r.text; }
+    last = r; console.error(`Selgia: ${model} → ${r.status} ${r.detail}`);
+  }
+  throw new Error(last.detail || 'sin respuesta');
 }
 
 /* ---------- contraseñas y sesiones ---------- */
@@ -584,6 +619,19 @@ async function route(req, res, url) {
         return json(res, 200, { reply: reply.slice(0, 2500) });
       } catch (e) { return json(res, 502, { error: 'Selgia no pudo responder ahora. Intenta de nuevo en un momento 🙏' }); }
       finally { sgActive--; }
+    }
+    if (p === '/api/selgia-test' && m === 'POST') {
+      if (u.role !== 'admin') return json(res, 403, { error: 'Solo el administrador.' });
+      if (!LLM_KEY) return json(res, 200, { configured: false });
+      let host = LLM_BASE; try { host = new URL(LLM_BASE).host; } catch (e) { }
+      const results = [];
+      for (const model of [LLM_MODEL, LLM_FALLBACK].filter((m2, i, a) => m2 && a.indexOf(m2) === i)) {
+        const r = await llmOnce(model, [{ role: 'user', content: 'Responde solo: hola' }], 20);
+        results.push({ model, ok: r.ok, status: r.status, detail: r.ok ? r.text.slice(0, 60) : r.detail });
+      }
+      llmModelsCache = { at: 0, ids: [] };
+      const models = (await llmListModels()).filter(id => !NOT_CHAT.test(id)).slice(0, 14);
+      return json(res, 200, { configured: true, host, keyLen: LLM_KEY.length, results, models });
     }
     if (p === '/api/storage' && m === 'GET') {
       if (u.role !== 'admin') return json(res, 403, { error: 'Solo el administrador.' });
